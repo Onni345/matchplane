@@ -1,0 +1,43 @@
+# Binaries & build outputs
+bin/
+dist/
+*.exe
+*.test
+*.out
+coverage.out
+
+# Go
+go.work
+go.work.sum
+
+# JVM / Maven (Flink)
+flink/target/
+*.class
+*.jar
+dependency-reduced-pom.xml
+
+# Python / Spark
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+spark-warehouse/
+metastore_db/
+derby.log
+
+# Local infra data, logs & env
+.env
+.env.*
+!.env.example
+data/
+logs/
+*.log
+*.parquet
+infra/volumes/
+
+# OS & editors
+.DS_Store
+.idea/
+.vscode/
+*.swp
