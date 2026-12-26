@@ -66,19 +66,83 @@ services:
         create_topic() {
           name="$$1"
           partitions="$$2"
+          cleanup="$${3:-delete}"
           /opt/kafka/bin/kafka-topics.sh \
             --bootstrap-server kafka:29092 \
             --create --if-not-exists \
             --topic "$$name" \
             --partitions "$$partitions" \
-            --replication-factor 1
+            --replication-factor 1 \
+            --config "cleanup.policy=$$cleanup"
         }
-        create_topic mm.commands.v1 6
-        create_topic mm.proposals.v1 6
-        create_topic mm.outcomes.v1 6
-        create_topic mm.audit.v1 6
+        create_topic mm.commands.v1 6 delete
+        create_topic mm.pool_events.v1 6 delete
+        create_topic mm.proposals.v1 6 delete
+        create_topic mm.requeue.v1 6 delete
+        create_topic mm.outcomes.v1 6 delete
+        create_topic mm.audit.v1 6 delete
+        create_topic mm.dlq.v1 3 delete
+        create_topic mm.control.leases.v1 3 compact
+        create_topic mm.control.config.v1 1 compact
         echo "kafka topics initialized"
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    profiles: ["analytics"]
+    ports:
+      - "${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+      - "${CLICKHOUSE_NATIVE_PORT:-9000}:9000"
+    volumes:
+      - chdata:/var/lib/clickhouse
+      - ../clickhouse:/docker-entrypoint-initdb.d:ro
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    mem_limit: 1g
+
+  flink-jobmanager:
+    image: flink:1.20.0-java17
+    profiles: ["streaming"]
+    command: jobmanager
+    ports:
+      - "8082:8081"
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        jobmanager.memory.process.size: 1024m
+    mem_limit: 1280m
+
+  flink-taskmanager:
+    image: flink:1.20.0-java17
+    profiles: ["streaming"]
+    command: taskmanager
+    depends_on:
+      - flink-jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        taskmanager.memory.process.size: 1280m
+    mem_limit: 1536m
+
+  spark-calibrate:
+    image: apache/spark:3.5.3-python3
+    profiles: ["batch"]
+    working_dir: /opt/matchplane
+    volumes:
+      - ..:/opt/matchplane
+    command:
+      - /opt/spark/bin/spark-submit
+      - spark/calibrate_and_replay.py
+      - --generate-sample
+      - --input
+      - data/outcomes.parquet
+      - --output
+      - data/candidate_config.json
+    mem_limit: 1536m
 
 volumes:
   pgdata:
   kafkadata:
+  chdata:
