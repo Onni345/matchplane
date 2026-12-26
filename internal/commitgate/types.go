@@ -74,3 +74,27 @@ type CommitResult struct {
 	Reason          AbortReason
 	ReadyDeadlineAt time.Time
 }
+
+type ReadyCheckInput struct {
+	MatchID  string
+	PlayerID string
+	Accepted bool
+}
+
+type RequeueTicket struct {
+	TicketID     string    `json:"ticket_id"`
+	PoolShardID  string    `json:"pool_shard_id"`
+	Version      int64     `json:"version"`
+	RequeueCount int       `json:"requeue_count"`
+	EnqueuedAt   time.Time `json:"enqueued_at"`
+}
+
+type ReadyCheckResult struct {
+	MatchID        string          `json:"match_id"`
+	MatchState     string          `json:"match_state"`
+	Aborted        bool            `json:"aborted"`
+	Finalized      bool            `json:"finalized"`
+	Reason         string          `json:"reason,omitempty"`
+	Requeued       []RequeueTicket `json:"requeued,omitempty"`
+	TimedOutTicket []string        `json:"timed_out_tickets,omitempty"`
+}

@@ -450,6 +450,273 @@ func (g *Gate) CommitProposal(ctx context.Context, proposal events.MatchProposed
 	}, nil
 }
 
+// RespondReadyCheck records a player's accept/decline decision.
+// When every member accepts, the match transitions to MATCHED.
+// When any member declines, the match aborts, claims are released, the
+// declining ticket times out, and innocent tickets requeue with enqueued_at preserved.
+func (g *Gate) RespondReadyCheck(ctx context.Context, in ReadyCheckInput) (ReadyCheckResult, error) {
+	if in.MatchID == "" || in.PlayerID == "" {
+		return ReadyCheckResult{}, errors.New("match_id and player_id are required")
+	}
+
+	tx, err := g.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ReadyCheckResult{}, err
+	}
+	defer rollbackQuietly(tx)
+
+	var (
+		matchState string
+		shardID    string
+		leaseEpoch int64
+		cfgEpoch   int64
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT state, pool_shard_id, lease_epoch, config_epoch
+		FROM matches
+		WHERE match_id = $1
+		FOR UPDATE
+	`, in.MatchID).Scan(&matchState, &shardID, &leaseEpoch, &cfgEpoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ReadyCheckResult{}, fmt.Errorf("match not found: %s", in.MatchID)
+	}
+	if err != nil {
+		return ReadyCheckResult{}, err
+	}
+	if matchState != "RESERVED" {
+		return ReadyCheckResult{MatchID: in.MatchID, MatchState: matchState}, tx.Commit()
+	}
+
+	newState := "ACCEPTED"
+	if !in.Accepted {
+		newState = "DECLINED"
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE match_members
+		SET ready_state = $3
+		WHERE match_id = $1 AND player_id = $2
+	`, in.MatchID, in.PlayerID, newState)
+	if err != nil {
+		return ReadyCheckResult{}, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return ReadyCheckResult{}, err
+	}
+	if affected == 0 {
+		return ReadyCheckResult{}, fmt.Errorf("player %s not in match %s", in.PlayerID, in.MatchID)
+	}
+
+	if !in.Accepted {
+		result, err := abortMatchLocked(ctx, tx, in.MatchID, shardID, leaseEpoch, cfgEpoch, "ready_declined")
+		if err != nil {
+			return ReadyCheckResult{}, err
+		}
+		return result, tx.Commit()
+	}
+
+	var pendingCount int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM match_members
+		WHERE match_id = $1 AND ready_state <> 'ACCEPTED'
+	`, in.MatchID).Scan(&pendingCount); err != nil {
+		return ReadyCheckResult{}, err
+	}
+	if pendingCount > 0 {
+		if err := insertAuditTx(ctx, tx, string(events.EventReadyAccepted), in.MatchID, shardID, leaseEpoch, cfgEpoch, "", map[string]any{
+			"player_id": in.PlayerID,
+		}); err != nil {
+			return ReadyCheckResult{}, err
+		}
+		return ReadyCheckResult{MatchID: in.MatchID, MatchState: "RESERVED"}, tx.Commit()
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE matches SET state = 'MATCHED', updated_at = now() WHERE match_id = $1
+	`, in.MatchID); err != nil {
+		return ReadyCheckResult{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE active_player_claims SET state = 'MATCHED' WHERE match_id = $1
+	`, in.MatchID); err != nil {
+		return ReadyCheckResult{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tickets
+		SET state = 'MATCHED', version = version + 1, updated_at = now()
+		WHERE active_match_id = $1 AND state = 'RESERVED'
+	`, in.MatchID); err != nil {
+		return ReadyCheckResult{}, err
+	}
+	if err := insertAuditTx(ctx, tx, "MatchFinalized", in.MatchID, shardID, leaseEpoch, cfgEpoch, "", nil); err != nil {
+		return ReadyCheckResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return ReadyCheckResult{}, err
+	}
+	return ReadyCheckResult{MatchID: in.MatchID, MatchState: "MATCHED", Finalized: true}, nil
+}
+
+// ExpireReadyChecks aborts RESERVED matches past ready_deadline_at, timing out
+// non-accepting tickets and requeueing accepted innocent tickets.
+func (g *Gate) ExpireReadyChecks(ctx context.Context, limit int) ([]ReadyCheckResult, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := g.db.QueryContext(ctx, `
+		SELECT match_id FROM matches
+		WHERE state = 'RESERVED' AND ready_deadline_at <= $1
+		ORDER BY ready_deadline_at
+		LIMIT $2
+	`, g.now().UTC(), limit)
+	if err != nil {
+		return nil, err
+	}
+	var matchIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		matchIDs = append(matchIDs, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	var results []ReadyCheckResult
+	for _, mid := range matchIDs {
+		tx, err := g.db.BeginTx(ctx, nil)
+		if err != nil {
+			return results, err
+		}
+		var (
+			state      string
+			shardID    string
+			leaseEpoch int64
+			cfgEpoch   int64
+		)
+		err = tx.QueryRowContext(ctx, `
+			SELECT state, pool_shard_id, lease_epoch, config_epoch
+			FROM matches WHERE match_id = $1 FOR UPDATE
+		`, mid).Scan(&state, &shardID, &leaseEpoch, &cfgEpoch)
+		if err != nil || state != "RESERVED" {
+			rollbackQuietly(tx)
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE match_members SET ready_state = 'TIMED_OUT'
+			WHERE match_id = $1 AND ready_state = 'PENDING'
+		`, mid); err != nil {
+			rollbackQuietly(tx)
+			return results, err
+		}
+		res, err := abortMatchLocked(ctx, tx, mid, shardID, leaseEpoch, cfgEpoch, "ready_timeout")
+		if err != nil {
+			rollbackQuietly(tx)
+			return results, err
+		}
+		if err := tx.Commit(); err != nil {
+			return results, err
+		}
+		results = append(results, res)
+	}
+	return results, nil
+}
+
+func abortMatchLocked(ctx context.Context, tx *sql.Tx, matchID, shardID string, leaseEpoch, cfgEpoch int64, reason string) (ReadyCheckResult, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT ticket_id, bool_or(ready_state IN ('DECLINED', 'TIMED_OUT')) AS guilty
+		FROM match_members
+		WHERE match_id = $1
+		GROUP BY ticket_id
+		ORDER BY ticket_id
+	`, matchID)
+	if err != nil {
+		return ReadyCheckResult{}, err
+	}
+	type ticketFate struct {
+		id     string
+		guilty bool
+	}
+	var fates []ticketFate
+	for rows.Next() {
+		var f ticketFate
+		if err := rows.Scan(&f.id, &f.guilty); err != nil {
+			rows.Close()
+			return ReadyCheckResult{}, err
+		}
+		fates = append(fates, f)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return ReadyCheckResult{}, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM active_player_claims WHERE match_id = $1
+	`, matchID); err != nil {
+		return ReadyCheckResult{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE matches SET state = 'ABORTED', abort_reason = $2, updated_at = now()
+		WHERE match_id = $1
+	`, matchID, reason); err != nil {
+		return ReadyCheckResult{}, err
+	}
+
+	result := ReadyCheckResult{
+		MatchID:    matchID,
+		MatchState: "ABORTED",
+		Aborted:    true,
+		Reason:     reason,
+	}
+
+	for _, f := range fates {
+		if f.guilty {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tickets
+				SET state = 'TIMED_OUT', version = version + 1, active_match_id = NULL, updated_at = now()
+				WHERE ticket_id = $1 AND active_match_id = $2
+			`, f.id, matchID); err != nil {
+				return ReadyCheckResult{}, err
+			}
+			result.TimedOutTicket = append(result.TimedOutTicket, f.id)
+			continue
+		}
+
+		// Preserve enqueued_at so innocent tickets retain their wait-time priority.
+		var rq RequeueTicket
+		if err := tx.QueryRowContext(ctx, `
+			UPDATE tickets
+			SET state = 'SEARCHING',
+			    version = version + 1,
+			    requeue_count = requeue_count + 1,
+			    active_match_id = NULL,
+			    updated_at = now()
+			WHERE ticket_id = $1 AND active_match_id = $2
+			RETURNING ticket_id, pool_shard_id, version, requeue_count, enqueued_at
+		`, f.id, matchID).Scan(&rq.TicketID, &rq.PoolShardID, &rq.Version, &rq.RequeueCount, &rq.EnqueuedAt); err != nil {
+			return ReadyCheckResult{}, err
+		}
+		result.Requeued = append(result.Requeued, rq)
+	}
+
+	eventType := string(events.EventReadyDeclined)
+	if reason == "ready_timeout" {
+		eventType = string(events.EventReadyTimedOut)
+	}
+	if err := insertAuditTx(ctx, tx, eventType, matchID, shardID, leaseEpoch, cfgEpoch, reason, map[string]any{
+		"requeued_count":  len(result.Requeued),
+		"timed_out_count": len(result.TimedOutTicket),
+	}); err != nil {
+		return ReadyCheckResult{}, err
+	}
+	return result, nil
+}
+
 var errMembershipMismatch = errors.New("proposal membership mismatch")
 
 func verifyMembership(ctx context.Context, tx *sql.Tx, sortedTicketIDs []string, sortedMembers []events.ProposalMember) error {
